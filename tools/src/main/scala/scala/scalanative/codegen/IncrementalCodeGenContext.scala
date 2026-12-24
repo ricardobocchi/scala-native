@@ -42,8 +42,14 @@ private[codegen] class IncrementalCodeGenContext(
     Files.deleteIfExists(dumpPackage2hash)
   }
 
-  def addEntry(packageName: String, defns: Seq[nir.Defn]): Unit = {
+  def addEntry(packageName: String, defns: Seq[nir.Defn]): Long = {
     val hash = defns.foldLeft(seed + layoutsKey(defns))(_ + _.hashCode())
+    addEntry(packageName, hash)
+    hash
+  }
+
+  /** Adds the entry of a file whose key is known. */
+  def addEntry(packageName: String, hash: Long): Unit = {
     val prevHash = pack2hashPrev.get(packageName)
     package2hash.put(packageName, hash)
     if (prevHash.forall(_ != hash)) {

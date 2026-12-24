@@ -122,6 +122,7 @@ object CodeGen {
       def separateIncrementally(): IRGenerators = {
         val ctx = new IncrementalCodeGenContext(config, meta)
         ctx.collectFromPreviousState()
+        val reuse = new LoweringReuse(config, meta)
 
         // Partition into multiple LLVM IR files per Scala source file originated from.
         // We previously partitioned LLVM IR files by package.
@@ -142,12 +143,6 @@ object CodeGen {
         val llvmIRGenerators = assembly.groupBy(outputFileId).toSeq.map {
           case (dir, unlowered) =>
             Future {
-              // The reuse of a file is decided by its lowered definitions
-              val lower = definitions()
-              val defns = unlowered.map {
-                case defn: nir.Defn.Define => lower(defn)
-                case defn                  => defn
-              }
               val hash = dir.hashCode().toHexString
               val extension =
                 ir.ModuleWriter(config.compilerConfig.emitTextualIR)
@@ -155,7 +150,19 @@ object CodeGen {
               val outFile = outputDirPath.resolve(s"$hash.$extension")
               val ownerDirectory = outFile.getParent()
 
-              ctx.addEntry(hash, defns)
+              // The reuse of a file is decided by its lowered definitions
+              lazy val defns = {
+                val lower = definitions()
+                unlowered.map {
+                  case defn: nir.Defn.Define => lower(defn)
+                  case defn                  => defn
+                }
+              }
+              val key = reuse.keyOf(hash, unlowered) match {
+                case Some(key) => ctx.addEntry(hash, key); key
+                case None      => ctx.addEntry(hash, defns)
+              }
+              reuse.update(hash, unlowered, key)
               // Also if the output is missing, e.g. removed by a build in the
               // other format
               if (ctx.shouldCompile(hash) || !Files.exists(outFile)) {
@@ -178,8 +185,10 @@ object CodeGen {
         val failed = new AtomicBoolean(false)
         llvmIRGenerators.map(_.transform { result =>
           if (result.isFailure) failed.set(true)
-          if (remaining.decrementAndGet() == 0)
+          if (remaining.decrementAndGet() == 0) {
             ctx.finish(succeeded = !failed.get())
+            if (!failed.get()) reuse.finish()
+          }
           result
         })
       }

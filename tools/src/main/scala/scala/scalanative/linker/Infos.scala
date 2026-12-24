@@ -360,6 +360,9 @@ object ReachabilityAnalysis {
       def isSelfRecursive(symbol: nir.Global.Member): Boolean =
         recursive.contains(symbol)
 
+      /** All symbols that are [[isSelfRecursive]]. */
+      def recursiveSymbols: collection.Set[nir.Global.Member] = recursive
+
       /* The symbols that reach themselves: the ones that refer to themselves
        * and the members of the strongly connected components of the graph
        * that have more of them (Tarjan's algorithm, with an explicit stack).
@@ -425,29 +428,10 @@ object ReachabilityAnalysis {
           .newBuilder[nir.Global.Member, Set[nir.Global.Member]]
         buf.sizeHint(defns.size)
 
-        defns.foreach { defn =>
-          infos.get(defn.name).foreach {
-            case method: linker.Method =>
-              val symbols = mutable.Set.empty[nir.Global.Member]
-              new nir.Traverse {
-                override def onVal(value: nir.Val): Unit = value match {
-                  case nir.Val.Global(sym: nir.Global.Member, _) =>
-                    symbols += sym
-                  case _ => super.onVal(value)
-                }
-                override def onOp(op: nir.Op): Unit = op match {
-                  case nir.Op.Method(v, sig) =>
-                    v.ty match {
-                      case owner: nir.Type.RefKind =>
-                        symbols += owner.className.member(sig)
-                      case _ => ()
-                    }
-                  case _ => super.onOp(op)
-                }
-              }.onInsts(method.insts)
-              buf += ((method.name, symbols.toSet))
-            case _ => ()
-          }
+        defns.foreach {
+          case defn: nir.Defn.Define =>
+            buf += ((defn.name, defn.directSymbolRefs))
+          case _ => ()
         }
         buf.result()
       }

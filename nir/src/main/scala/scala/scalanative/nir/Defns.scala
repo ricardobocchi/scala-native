@@ -111,6 +111,30 @@ object Defn {
       case nir.Inst.Let(_, _: nir.Op.Stackalloc, _) => true
       case _                                        => false
     }
+
+    /** The members the body refers to directly: by name or as the statically
+     *  known method of a virtual call. Kept, as definitions of libraries are
+     *  shared by the builds in one JVM.
+     */
+    private[scalanative] lazy val directSymbolRefs: Set[Global.Member] = {
+      val symbols = Set.newBuilder[Global.Member]
+      new Traverse {
+        override def onVal(value: Val): Unit = value match {
+          case Val.Global(sym: Global.Member, _) => symbols += sym
+          case _                                 => super.onVal(value)
+        }
+        override def onOp(op: Op): Unit = op match {
+          case Op.Method(v, sig) =>
+            v.ty match {
+              case owner: Type.RefKind =>
+                symbols += owner.className.member(sig)
+              case _ => ()
+            }
+          case _ => super.onOp(op)
+        }
+      }.onInsts(insts)
+      symbols.result()
+    }
   }
 
   object Define {

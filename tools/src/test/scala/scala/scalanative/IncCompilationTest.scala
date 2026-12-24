@@ -417,6 +417,123 @@ class IncCompilationTest extends codegen.CodeGenSpec {
     }
   }
 
+  /* Generates the code of A and B, defined in different files, after each change
+   * of B. It has to be the code generated without a previous build, also when
+   * the change affects how the unchanged A is lowered.
+   */
+  @Test def reusedLoweringMatchesCleanBuild(): Unit = withOutDir { outDir =>
+    val classesDir = Files.createDirectory(outDir.resolve("classes"))
+    val compiler = NIRCompiler.getCompiler(classesDir)
+    val sources = Map(
+      "a/A.scala" ->
+        """|object A {
+           |  @noinline def call(b: B): Int = b.f(1)
+           |  @noinline def callTrait(t: T): Int = t.g(1)
+           |  @noinline def isB(x: AnyRef): Boolean = x.isInstanceOf[B]
+           |  @noinline def isT(x: AnyRef): Boolean = x.isInstanceOf[T]
+           |  @noinline def areB(x: AnyRef): Boolean = x.isInstanceOf[Array[B]]
+           |  @noinline def field(b: B): Int = b.last
+           |  @noinline def create(): AnyRef = new B
+           |  @noinline def ping(n: Int): Int = B.pong(n)
+           |  def main(args: Array[String]): Unit = {
+           |    val b = B.make()
+           |    println(call(b) + callTrait(b) + field(b) + ping(1))
+           |    println(isB(create()) || isT(args) || areB(Array(b)))
+           |  }
+           |}""".stripMargin,
+      "b/B.scala" -> ""
+    )
+    def sourceOfB(
+        body: String = "x + 1",
+        fields: String = "",
+        make: String = "new B",
+        pong: String = "n",
+        others: String = ""
+    ): String =
+      s"""|trait T { def g(x: Int): Int = x }
+          |class B extends T {
+          |  $fields
+          |  var last: Int = 1
+          |  def f(x: Int): Int = $body
+          |}
+          |$others
+          |object B {
+          |  def make(): B = $make
+          |  def pong(n: Int): Int = $pong
+          |}""".stripMargin
+    val subclass = "class C extends B { override def f(x: Int): Int = 7 }"
+    val versions = Seq(
+      "initial" -> sourceOfB(),
+      "method body" -> sourceOfB(body = "x + 2"),
+      "unused subclass" -> sourceOfB(others = subclass),
+      "allocated subclass" -> sourceOfB(make = "new C", others = subclass),
+      "overridden trait method" -> sourceOfB(
+        make = "new D",
+        others = "class D extends B { override def g(x: Int): Int = 8 }"
+      ),
+      "new class implementing the trait" -> sourceOfB(
+        pong = "new E().g(n)",
+        others = "class E extends T { override def g(x: Int): Int = 9 }"
+      ),
+      "new field" -> sourceOfB(fields = "var first: Long = 2L"),
+      "recursion" -> sourceOfB(pong = "if (n <= 0) 0 else A.ping(n - 1)"),
+      "reverted" -> sourceOfB()
+    )
+
+    val skipped = scala.collection.mutable.Map.empty[String, String]
+    NIRCompiler.withSourceDir(sources) { sourcesDir =>
+      versions.zipWithIndex.foreach {
+        case ((change, sourceOfB), idx) =>
+          IO.write(sourcesDir.resolve("b").resolve("B.scala"), sourceOfB)
+          IO.deleteRecursive(classesDir)
+          Files.createDirectory(classesDir)
+          compiler.compile(sourcesDir)
+
+          def generate(baseDir: String): Map[String, String] = Scope {
+            implicit in =>
+              val nativeConfig = defaultNativeConfig
+                .withOptimize(false)
+                .withMultithreading(true)
+              val config = makeConfig(classesDir, "out5", "A", nativeConfig)
+                .withBaseDir(outDir.resolve(baseDir))
+                .withLogger(
+                  Logger(
+                    _ => (),
+                    msg =>
+                      if (msg.startsWith("Skipped lowering"))
+                        skipped(s"$change, $baseDir") = msg,
+                    _ => (),
+                    _ => (),
+                    _ => ()
+                  )
+                )
+              Files.createDirectories(config.workDir)
+              val generated = for {
+                linked <- ScalaNative.link(config, ScalaNative.entries(config))
+                files <- ScalaNative.codegen(config, linked)
+                paths <- scala.concurrent.Future.sequence(files)
+              } yield paths.map { path =>
+                path.getFileName().toString -> new String(
+                  Files.readAllBytes(path)
+                )
+              }.toMap
+              val result = Await.result(generated, duration.Duration.Inf)
+              Build.dumpUserConfigHash(config)
+              result
+          }
+          val incremental = generate("incremental")
+          val clean = generate(s"clean$idx")
+          assertEquals(change, clean.keySet, incremental.keySet)
+          val different = clean.keySet.filter(f => clean(f) != incremental(f))
+          assertEquals(s"$change: stale files", Set.empty, different)
+      }
+    }
+    assertFalse(
+      s"reused after a change of a method body: $skipped",
+      skipped("method body, incremental").startsWith("Skipped lowering 0 ")
+    )
+  }
+
   private def makeChanged(outDir: Path, changedTop: Set[String])(implicit
       in: Scope
   ): Unit = {
