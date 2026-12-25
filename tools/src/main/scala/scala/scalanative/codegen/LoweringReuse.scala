@@ -13,11 +13,13 @@ import scala.collection.concurrent.TrieMap
  *  Lowering a method reads its definition and facts about the whole program.
  *  When these facts are the ones of the previous build, the key that
  *  [[IncrementalCodeGenContext]] computed for a file still holds if the file
- *  has the same definitions. This is the case for most of a program after a
- *  method body was edited: the classes of the libraries are not even read
- *  again, see [[linker.ClassPath]].
+ *  has the same definitions. Only the layouts and positions of the classes the
+ *  file refers to are looked up again. This is the case for most of a program
+ *  after a method body was edited: the classes of the libraries are not even
+ *  read again, see [[linker.ClassPath]].
  */
 private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
+  import IncrementalCodeGenContext.FileKey
   import LoweringReuse._
 
   private val workDir = config.workDir.toAbsolutePath()
@@ -38,14 +40,14 @@ private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
   /** The key of the file if lowering `defns` would give the definitions of the
    *  previous build.
    */
-  def keyOf(file: String, defns: Seq[nir.Defn]): Option[Long] =
+  def keyOf(file: String, defns: Seq[nir.Defn]): Option[FileKey] =
     previous.get(file).filter(prev => same(prev.defns, defns)).map { prev =>
       reused.incrementAndGet()
       prev.key
     }
 
   /** Remembers the key computed for the file with the `defns`, not lowered. */
-  def update(file: String, defns: Seq[nir.Defn], key: Long): Unit =
+  def update(file: String, defns: Seq[nir.Defn], key: FileKey): Unit =
     current.files.put(file, new File(defns, key))
 
   def finish(): Unit = {
@@ -60,7 +62,10 @@ private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
 }
 
 private[codegen] object LoweringReuse {
-  private final class File(val defns: Seq[nir.Defn], val key: Long)
+  private final class File(
+      val defns: Seq[nir.Defn],
+      val key: IncrementalCodeGenContext.FileKey
+  )
   private final class State(val facts: Seq[Any]) {
     val files = TrieMap.empty[String, File]
   }
@@ -78,12 +83,11 @@ private[codegen] object LoweringReuse {
 
   /** Everything lowering reads of the program besides the lowered definition.
    *  The rest of `Metadata`, e.g. layouts and method tables, is computed from
-   *  what is listed here.
+   *  what is listed here. Positions are not: they only reach the debug
+   *  metadata, and are part of the key of each file.
    */
   private def programFacts(meta: Metadata): Seq[Any] = {
     val analysis = meta.analysis
-    // Emitted with the debug metadata only
-    val withPositions = meta.config.sourceLevelDebuggingConfig.enabled
     // Independent of the order, which may differ between builds
     def unordered(items: Iterator[Any]): (Int, Long) = {
       var count = 0
@@ -96,15 +100,9 @@ private[codegen] object LoweringReuse {
     }
     def scopeFacts(info: linker.ScopeInfo): Seq[Any] = Seq(
       info.attrs,
-      if (withPositions) Some(info.position) else None,
       // Fields are laid out in the order of declaration
       info.members.iterator.collect {
-        case field: linker.Field =>
-          (
-            field.name,
-            field.ty,
-            if (withPositions) Some(field.position) else None
-          )
+        case field: linker.Field => (field.name, field.ty)
       }.toList,
       unordered(info.calls.iterator),
       unordered(info.responds.iterator)

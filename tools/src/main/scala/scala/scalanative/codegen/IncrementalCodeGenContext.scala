@@ -21,6 +21,8 @@ private[codegen] class IncrementalCodeGenContext(
     config: build.Config,
     meta: Metadata
 ) {
+  import IncrementalCodeGenContext.FileKey
+
   private val seed: Long = meta.emissionFacts.##.toLong
   private val package2hash: TrieMap[String, Long] = TrieMap[String, Long]()
   private val pack2hashPrev: TrieMap[String, Long] = TrieMap[String, Long]()
@@ -42,14 +44,21 @@ private[codegen] class IncrementalCodeGenContext(
     Files.deleteIfExists(dumpPackage2hash)
   }
 
-  def addEntry(packageName: String, defns: Seq[nir.Defn]): Long = {
-    val hash = defns.foldLeft(seed + layoutsKey(defns))(_ + _.hashCode())
-    addEntry(packageName, hash)
-    hash
+  def addEntry(packageName: String, defns: Seq[nir.Defn]): FileKey = {
+    val key = new FileKey(
+      defns.foldLeft(0L)(_ + _.hashCode()),
+      referredScopes(defns)
+    )
+    addEntry(packageName, key)
+    key
   }
 
-  /** Adds the entry of a file whose key is known. */
-  def addEntry(packageName: String, hash: Long): Unit = {
+  /** Adds the entry of a file whose lowered definitions are the ones `key` was
+   *  computed for. The layouts and positions of the classes they refer to are
+   *  the ones of this build.
+   */
+  def addEntry(packageName: String, key: FileKey): Unit = {
+    val hash = seed + key.defns + layoutsKey(key.scopes)
     val prevHash = pack2hashPrev.get(packageName)
     package2hash.put(packageName, hash)
     if (prevHash.forall(_ != hash)) {
@@ -123,9 +132,18 @@ private[codegen] class IncrementalCodeGenContext(
    *  it describes, with their parents, traits and fields, see MetadataCodeGen.
    *  Those of other files change without changing `defns`.
    */
-  private def layoutsKey(defns: Seq[nir.Defn]): Long = {
+  private def layoutsKey(scopes: Array[nir.Global.Top]): Long =
+    scopes.foldLeft(0L) { (key, name) =>
+      meta.analysis.infos.get(name) match {
+        case Some(cls: linker.Class)                     => key + ownKey(cls)
+        case Some(trt: linker.Trait) if describesClasses => key + ownKey(trt)
+        case _                                           => key
+      }
+    }
+
+  /** The classes and traits of [[layoutsKey]] for `defns`. */
+  private def referredScopes(defns: Seq[nir.Defn]): Array[nir.Global.Top] = {
     val seen = mutable.Set.empty[nir.Global.Top]
-    var key = 0L
 
     val traverse = new nir.Traverse {
       override def onDefn(defn: nir.Defn): Unit = {
@@ -147,25 +165,33 @@ private[codegen] class IncrementalCodeGenContext(
 
       def onScope(name: nir.Global.Top): Unit =
         if (seen.add(name)) meta.analysis.infos.get(name).foreach {
-          case cls: linker.Class =>
-            key += ownKey(cls)
-            if (describesClasses) {
-              meta.layout
-                .get(cls)
-                .foreach(_.entries.foreach { field =>
-                  onType(field.ty)
-                })
-              cls.parent.foreach(parent => onScope(parent.name))
-              cls.traits.foreach(trt => onScope(trt.name))
-            }
+          case cls: linker.Class if describesClasses =>
+            meta.layout
+              .get(cls)
+              .foreach(_.entries.foreach { field =>
+                onType(field.ty)
+              })
+            cls.parent.foreach(parent => onScope(parent.name))
+            cls.traits.foreach(trt => onScope(trt.name))
           case trt: linker.Trait if describesClasses =>
-            key += ownKey(trt)
             trt.traits.foreach(parent => onScope(parent.name))
           case _ => ()
         }
     }
 
     traverse.onDefns(defns)
-    key
+    seen.toArray
   }
+}
+
+private[codegen] object IncrementalCodeGenContext {
+
+  /** What the key of a generated file is computed from.
+   *
+   *  @param defns
+   *    hash of the lowered definitions
+   *  @param scopes
+   *    classes and traits the generated code depends on, besides `defns`
+   */
+  final class FileKey(val defns: Long, val scopes: Array[nir.Global.Top])
 }

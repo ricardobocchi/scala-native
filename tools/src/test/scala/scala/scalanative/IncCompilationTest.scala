@@ -421,7 +421,75 @@ class IncCompilationTest extends codegen.CodeGenSpec {
    * of B. It has to be the code generated without a previous build, also when
    * the change affects how the unchanged A is lowered.
    */
-  @Test def reusedLoweringMatchesCleanBuild(): Unit = withOutDir { outDir =>
+  @Test def reusedLoweringMatchesCleanBuild(): Unit = {
+    val subclass = "class C extends B { override def f(x: Int): Int = 7 }"
+    assertReusedLoweringMatchesCleanBuild(
+      debugMetadata = false,
+      "initial" -> sourceOfB(),
+      "method body" -> sourceOfB(body = "x + 2"),
+      "unused subclass" -> sourceOfB(others = subclass),
+      "allocated subclass" -> sourceOfB(make = "new C", others = subclass),
+      "overridden trait method" -> sourceOfB(
+        make = "new D",
+        others = "class D extends B { override def g(x: Int): Int = 8 }"
+      ),
+      "new class implementing the trait" -> sourceOfB(
+        pong = "new E().g(n)",
+        others = "class E extends T { override def g(x: Int): Int = 9 }"
+      ),
+      "new field" -> sourceOfB(fields = "var first: Long = 2L"),
+      "recursion" -> sourceOfB(pong = "if (n <= 0) 0 else A.ping(n - 1)"),
+      "reverted" -> sourceOfB()
+    )
+  }
+
+  // The positions of the classes of B are in the debug metadata of A
+  @Test def reusedLoweringMatchesCleanBuildWithDebugMetadata(): Unit =
+    assertReusedLoweringMatchesCleanBuild(
+      debugMetadata = true,
+      "initial" -> sourceOfB(),
+      "method body" -> sourceOfB(body = "x + 2"),
+      "inserted lines" -> ("\n\n" + sourceOfB(body = "x + 2")),
+      "line in a method" -> sourceOfB(body = "{\n\n x + 2 }"),
+      "new field" -> sourceOfB(fields = "var first: Long = 2L")
+    )
+
+  private def sourceOfB(
+      body: String = "x + 1",
+      fields: String = "",
+      make: String = "new B",
+      pong: String = "n",
+      others: String = ""
+  ): String =
+    s"""|trait T { def g(x: Int): Int = x }
+        |class B extends T {
+        |  $fields
+        |  var last: Int = 1
+        |  def f(x: Int): Int = $body
+        |}
+        |$others
+        |object B {
+        |  def make(): B = $make
+        |  def pong(n: Int): Int = $pong
+        |}""".stripMargin
+
+  /* Debug metadata has the paths of the sources unpacked in the directory of
+   * the build, and lists the compilation units in an order that depends on them
+   */
+  private def withoutBaseDir(ir: String, config: Config): String =
+    ir.replace(config.baseDir.toString, "baseDir")
+      .linesIterator
+      .map { line =>
+        if (line.startsWith("!llvm.dbg.cu = "))
+          "![0-9]+".r.findAllIn(line).toSeq.sorted.mkString(" ")
+        else line
+      }
+      .mkString("\n")
+
+  private def assertReusedLoweringMatchesCleanBuild(
+      debugMetadata: Boolean,
+      versions: (String, String)*
+  ): Unit = withOutDir { outDir =>
     val classesDir = Files.createDirectory(outDir.resolve("classes"))
     val compiler = NIRCompiler.getCompiler(classesDir)
     val sources = Map(
@@ -443,43 +511,6 @@ class IncCompilationTest extends codegen.CodeGenSpec {
            |}""".stripMargin,
       "b/B.scala" -> ""
     )
-    def sourceOfB(
-        body: String = "x + 1",
-        fields: String = "",
-        make: String = "new B",
-        pong: String = "n",
-        others: String = ""
-    ): String =
-      s"""|trait T { def g(x: Int): Int = x }
-          |class B extends T {
-          |  $fields
-          |  var last: Int = 1
-          |  def f(x: Int): Int = $body
-          |}
-          |$others
-          |object B {
-          |  def make(): B = $make
-          |  def pong(n: Int): Int = $pong
-          |}""".stripMargin
-    val subclass = "class C extends B { override def f(x: Int): Int = 7 }"
-    val versions = Seq(
-      "initial" -> sourceOfB(),
-      "method body" -> sourceOfB(body = "x + 2"),
-      "unused subclass" -> sourceOfB(others = subclass),
-      "allocated subclass" -> sourceOfB(make = "new C", others = subclass),
-      "overridden trait method" -> sourceOfB(
-        make = "new D",
-        others = "class D extends B { override def g(x: Int): Int = 8 }"
-      ),
-      "new class implementing the trait" -> sourceOfB(
-        pong = "new E().g(n)",
-        others = "class E extends T { override def g(x: Int): Int = 9 }"
-      ),
-      "new field" -> sourceOfB(fields = "var first: Long = 2L"),
-      "recursion" -> sourceOfB(pong = "if (n <= 0) 0 else A.ping(n - 1)"),
-      "reverted" -> sourceOfB()
-    )
-
     val skipped = scala.collection.mutable.Map.empty[String, String]
     NIRCompiler.withSourceDir(sources) { sourcesDir =>
       versions.zipWithIndex.foreach {
@@ -494,6 +525,9 @@ class IncCompilationTest extends codegen.CodeGenSpec {
               val nativeConfig = defaultNativeConfig
                 .withOptimize(false)
                 .withMultithreading(true)
+                .withSourceLevelDebuggingConfig(conf =>
+                  if (debugMetadata) conf.enableAll else conf.disableAll
+                )
               val config = makeConfig(classesDir, "out5", "A", nativeConfig)
                 .withBaseDir(outDir.resolve(baseDir))
                 .withLogger(
@@ -513,8 +547,9 @@ class IncCompilationTest extends codegen.CodeGenSpec {
                 files <- ScalaNative.codegen(config, linked)
                 paths <- scala.concurrent.Future.sequence(files)
               } yield paths.map { path =>
-                path.getFileName().toString -> new String(
-                  Files.readAllBytes(path)
+                path.getFileName().toString -> withoutBaseDir(
+                  new String(Files.readAllBytes(path)),
+                  config
                 )
               }.toMap
               val result = Await.result(generated, duration.Duration.Inf)
@@ -528,9 +563,12 @@ class IncCompilationTest extends codegen.CodeGenSpec {
           assertEquals(s"$change: stale files", Set.empty, different)
       }
     }
-    assertFalse(
-      s"reused after a change of a method body: $skipped",
-      skipped("method body, incremental").startsWith("Skipped lowering 0 ")
+    for {
+      change <- Seq("method body", "inserted lines")
+      if versions.exists(_._1 == change)
+    } assertFalse(
+      s"reused after a change, $change: $skipped",
+      skipped(s"$change, incremental").startsWith("Skipped lowering 0 ")
     )
   }
 
