@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.collection.mutable
 import scala.concurrent._
 import scala.util.Success
+import scala.util.hashing.MurmurHash3
 
 import scala.scalanative.build
 import scala.scalanative.build.ScalaNative.{dumpDefns, encodedMainClass}
@@ -72,6 +73,36 @@ object CodeGen {
   }
 
   private final val EmptyPath = "__empty"
+
+  /** Instructions of a file above which it is split, see [[splitLargeFile]] */
+  private final val MaxFileSize = 40000
+
+  /** Splits a file with more than `maxSize` instructions, e.g. of a directory
+   *  of generated sources, as LLVM compiles each file in a single thread.
+   *
+   *  By class, so that an edit of a class does not move the others.
+   */
+  private[codegen] def splitLargeFile(
+      id: String,
+      defns: Seq[nir.Defn],
+      maxSize: Int
+  ): Seq[(String, Seq[nir.Defn])] = {
+    val size = defns.iterator.map {
+      case defn: nir.Defn.Define => defn.insts.size
+      case _                     => 1
+    }.sum
+    if (size <= maxSize) Seq(id -> defns)
+    else {
+      // A power of two: rarely changes with the size
+      val parts = Integer.highestOneBit(size / maxSize) * 2
+      defns
+        .groupBy { defn =>
+          Math.floorMod(MurmurHash3.stringHash(defn.name.top.id), parts)
+        }
+        .toSeq
+        .map { case (part, defns) => s"$id#$part" -> defns }
+    }
+  }
 
   /** Generate code for given assembly.
    *
@@ -140,7 +171,15 @@ object CodeGen {
         // To address this issue, we partition into multiple LLVM IR files per Scala source file originated from.
         // This will ensure that each LLVM IR file only references a single Scala source file,
         // which will prevent the Darwin linker failing to generate N_OSO symbols.
-        val llvmIRGenerators = assembly.groupBy(outputFileId).toSeq.map {
+        // Release modes keep large files whole, LLVM optimizes within a file.
+        val splitsLargeFiles =
+          config.compilerConfig.mode == build.Mode.debug && !config.targetsApple
+        val files = assembly.groupBy(outputFileId).toSeq.flatMap {
+          case (dir, defns) if splitsLargeFiles =>
+            splitLargeFile(dir, defns, MaxFileSize)
+          case file => Seq(file)
+        }
+        val llvmIRGenerators = files.map {
           case (dir, unlowered) =>
             Future {
               val hash = dir.hashCode().toHexString
