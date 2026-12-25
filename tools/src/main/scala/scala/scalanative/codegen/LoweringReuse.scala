@@ -1,14 +1,17 @@
 package scala.scalanative
 package codegen
 
+import java.io._
 import java.lang.ref.SoftReference
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.concurrent.TrieMap
+import scala.collection.mutable
+import scala.util.control.NonFatal
 
 /** Finds the generated files whose lowered definitions are known to be the ones
- *  of the previous build in this JVM, without lowering them.
+ *  of the previous build, without lowering them.
  *
  *  Lowering a method reads its definition and facts about the whole program.
  *  When these facts are the ones of the previous build, the key that
@@ -17,6 +20,9 @@ import scala.collection.concurrent.TrieMap
  *  file refers to are looked up again. This is the case for most of a program
  *  after a method body was edited: the classes of the libraries are not even
  *  read again, see [[linker.ClassPath]].
+ *
+ *  Within a JVM the definitions themselves are compared. Hashes of them and of
+ *  the facts are saved for the first build of the next JVM.
  */
 private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
   import IncrementalCodeGenContext.FileKey
@@ -36,6 +42,14 @@ private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
   private val withPositions =
     meta.config.sourceLevelDebuggingConfig.enabled
 
+  /** Keys saved by a build in another JVM, if there is none of this one */
+  private val savedPath = workDir.resolve("loweringKeys")
+  private val saved: collection.Map[String, Saved] =
+    if (previous.nonEmpty || build.Build.userConfigHasChanged(config)) Map.empty
+    else load(savedPath, describe(facts, meta))
+  // Saved again by finish once every file is generated
+  Files.deleteIfExists(savedPath)
+
   // Replaced only when every file was generated, see finish
   states.remove(workDir)
 
@@ -44,18 +58,31 @@ private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
   /** The key of the file if lowering `defns` would give the definitions of the
    *  previous build.
    */
-  def keyOf(file: String, defns: Seq[nir.Defn]): Option[FileKey] =
-    previous
-      .get(file)
-      .filter(prev => same(prev.defns, defns, withPositions))
-      .map { prev =>
-        reused.incrementAndGet()
-        prev.key
-      }
+  def keyOf(file: String, defns: Seq[nir.Defn]): Option[FileKey] = {
+    val key = previous.get(file) match {
+      case Some(prev) =>
+        if (same(prev.defns, defns, withPositions)) {
+          hashes.put(file, prev.hash)
+          Some(prev.key)
+        } else None
+      case None =>
+        saved.get(file).flatMap { prev =>
+          val hash = hashOf(defns, withPositions)
+          hashes.put(file, hash)
+          if (prev.hash == hash) Some(prev.key) else None
+        }
+    }
+    if (key.isDefined) reused.incrementAndGet()
+    key
+  }
+  private val hashes = TrieMap.empty[String, Long]
 
   /** Remembers the key computed for the file with the `defns`, not lowered. */
   def update(file: String, defns: Seq[nir.Defn], key: FileKey): Unit =
-    current.files.put(file, new File(defns, key))
+    current.files.put(
+      file,
+      new File(defns, key, hashes.getOrElse(file, hashOf(defns, withPositions)))
+    )
 
   def finish(): Unit = {
     config.logger.debug(
@@ -65,22 +92,104 @@ private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
       case (dir, ref) => if (ref.get() == null) states.remove(dir)
     }
     states.put(workDir, new SoftReference(current))
+    try save(savedPath, describe(facts, meta), current.files)
+    catch { case NonFatal(_) => Files.deleteIfExists(savedPath) }
   }
 }
 
-private[codegen] object LoweringReuse {
+private[scalanative] object LoweringReuse {
   import IncrementalCodeGenContext.positionsKey
 
   private final class File(
       val defns: Seq[nir.Defn],
+      val key: IncrementalCodeGenContext.FileKey,
+      val hash: Long
+  )
+  private final class Saved(
+      val hash: Long,
       val key: IncrementalCodeGenContext.FileKey
   )
+
+  private def hashOf(defns: Seq[nir.Defn], withPositions: Boolean): Long =
+    defns.foldLeft(defns.size.toLong) { (key, defn) =>
+      val hash = key + mix(defn.##)
+      if (withPositions) hash + positionsKey(defn) else hash
+    }
+
+  /** The facts, comparable between JVMs: hashes of 64 bits as text, the config
+   *  as in `userConfigHash`.
+   */
+  private def describe(facts: Seq[Any], meta: Metadata): String =
+    facts
+      .map {
+        case config: build.Config => config.compilerConfig.##
+        case fact                 => fact
+      }
+      .mkString("\n")
+
+  private def save(
+      path: Path,
+      facts: String,
+      files: collection.Map[String, File]
+  ): Unit = {
+    val out = new DataOutputStream(
+      new BufferedOutputStream(Files.newOutputStream(path))
+    )
+    try {
+      out.writeUTF(facts)
+      val names = mutable.LinkedHashMap.empty[nir.Global.Top, Int]
+      files.valuesIterator.foreach(
+        _.key.scopes.foreach(names.getOrElseUpdate(_, names.size))
+      )
+      out.writeInt(names.size)
+      names.keysIterator.foreach(name => out.writeUTF(name.id))
+      out.writeInt(files.size)
+      files.foreach {
+        case (name, file) =>
+          out.writeUTF(name)
+          out.writeLong(file.hash)
+          out.writeLong(file.key.defns)
+          out.writeInt(file.key.scopes.length)
+          file.key.scopes.foreach(scope => out.writeInt(names(scope)))
+      }
+    } finally out.close()
+  }
+
+  private def load(path: Path, facts: String): Map[String, Saved] =
+    if (!Files.exists(path)) Map.empty
+    else
+      try {
+        val in = new DataInputStream(
+          new BufferedInputStream(Files.newInputStream(path))
+        )
+        try
+          if (in.readUTF() != facts) Map.empty
+          else {
+            val names = Array.fill(in.readInt())(nir.Global.Top(in.readUTF()))
+            Seq
+              .fill(in.readInt()) {
+                val name = in.readUTF()
+                val hash = in.readLong()
+                val defns = in.readLong()
+                val scopes = Array.fill(in.readInt())(names(in.readInt()))
+                name -> new Saved(
+                  hash,
+                  new IncrementalCodeGenContext.FileKey(defns, scopes)
+                )
+              }
+              .toMap
+          }
+        finally in.close()
+      } catch { case NonFatal(_) => Map.empty }
   private final class State(val facts: Seq[Any]) {
     val files = TrieMap.empty[String, File]
   }
 
   // Soft references: given up when the build runs out of memory
   private val states = TrieMap.empty[Path, SoftReference[State]]
+
+  /** Leaves only what is saved in files, as in a new JVM. */
+  private[scalanative] def forget(): Unit = states.clear()
 
   /* Equal definitions have equal keys. Most are the same instances: only the
    * generated ones and those resolved while linking are new in each build.

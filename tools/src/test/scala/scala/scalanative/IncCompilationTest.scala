@@ -421,10 +421,17 @@ class IncCompilationTest extends codegen.CodeGenSpec {
    * of B. It has to be the code generated without a previous build, also when
    * the change affects how the unchanged A is lowered.
    */
-  @Test def reusedLoweringMatchesCleanBuild(): Unit = {
+  @Test def reusedLoweringMatchesCleanBuild(): Unit =
+    reusedLoweringMatchesCleanBuild(newJvm = false)
+
+  @Test def savedLoweringMatchesCleanBuild(): Unit =
+    reusedLoweringMatchesCleanBuild(newJvm = true)
+
+  private def reusedLoweringMatchesCleanBuild(newJvm: Boolean): Unit = {
     val subclass = "class C extends B { override def f(x: Int): Int = 7 }"
     assertReusedLoweringMatchesCleanBuild(
       debugMetadata = false,
+      newJvm = newJvm,
       "initial" -> sourceOfB(),
       "method body" -> sourceOfB(body = "x + 2"),
       "unused subclass" -> sourceOfB(others = subclass),
@@ -445,8 +452,17 @@ class IncCompilationTest extends codegen.CodeGenSpec {
 
   // The positions of the classes of B are in the debug metadata of A
   @Test def reusedLoweringMatchesCleanBuildWithDebugMetadata(): Unit =
+    reusedLoweringMatchesCleanBuildWithDebugMetadata(newJvm = false)
+
+  @Test def savedLoweringMatchesCleanBuildWithDebugMetadata(): Unit =
+    reusedLoweringMatchesCleanBuildWithDebugMetadata(newJvm = true)
+
+  private def reusedLoweringMatchesCleanBuildWithDebugMetadata(
+      newJvm: Boolean
+  ): Unit =
     assertReusedLoweringMatchesCleanBuild(
       debugMetadata = true,
+      newJvm = newJvm,
       "initial" -> sourceOfB(),
       "method body" -> sourceOfB(body = "x + 2"),
       "inserted lines" -> ("\n\n" + sourceOfB(body = "x + 2")),
@@ -491,6 +507,7 @@ class IncCompilationTest extends codegen.CodeGenSpec {
 
   private def assertReusedLoweringMatchesCleanBuild(
       debugMetadata: Boolean,
+      newJvm: Boolean,
       versions: (String, String)*
   ): Unit = withOutDir { outDir =>
     val classesDir = Files.createDirectory(outDir.resolve("classes"))
@@ -559,6 +576,7 @@ class IncCompilationTest extends codegen.CodeGenSpec {
               Build.dumpUserConfigHash(config)
               result
           }
+          if (newJvm) scalanative.codegen.LoweringReuse.forget()
           val incremental = generate("incremental")
           val clean = generate(s"clean$idx")
           assertEquals(change, clean.keySet, incremental.keySet)
