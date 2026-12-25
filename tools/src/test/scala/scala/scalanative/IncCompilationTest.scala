@@ -451,7 +451,10 @@ class IncCompilationTest extends codegen.CodeGenSpec {
       "method body" -> sourceOfB(body = "x + 2"),
       "inserted lines" -> ("\n\n" + sourceOfB(body = "x + 2")),
       "line in a method" -> sourceOfB(body = "{\n\n x + 2 }"),
-      "new field" -> sourceOfB(fields = "var first: Long = 2L")
+      "new field" -> sourceOfB(fields = "var first: Long = 2L"),
+      // Only moves instructions, not a class or the start of a method
+      "last method" -> sourceOfB(pong = "{ n + 1 }"),
+      "line in the last method" -> sourceOfB(pong = "{\n\n n + 1 }")
     )
 
   private def sourceOfB(

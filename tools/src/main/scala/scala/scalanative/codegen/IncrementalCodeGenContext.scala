@@ -46,7 +46,10 @@ private[codegen] class IncrementalCodeGenContext(
 
   def addEntry(packageName: String, defns: Seq[nir.Defn]): FileKey = {
     val key = new FileKey(
-      defns.foldLeft(declaredRttiKey(defns))(_ + _.hashCode()),
+      defns.foldLeft(declaredRttiKey(defns)) { (key, defn) =>
+        val hash = key + defn.hashCode()
+        if (describesClasses) hash + positionsKey(defn) else hash
+      },
       referredScopes(defns)
     )
     addEntry(packageName, key)
@@ -215,6 +218,36 @@ private[codegen] class IncrementalCodeGenContext(
 
 private[codegen] object IncrementalCodeGenContext {
   private val RttiSig: nir.Sig = nir.Sig.Generated("type")
+
+  /** Key of what the debug metadata describes of the instructions of `defn`: it
+   *  is not part of their equality.
+   */
+  def positionsKey(defn: nir.Defn): Long = {
+    // Most are in the file of the previous one
+    var source: nir.SourceFile = null
+    var sourceHash = 0
+    var key = 0L
+    def add(pos: nir.SourcePosition): Unit = {
+      if (pos.source ne source) {
+        source = pos.source
+        sourceHash = source.##
+      }
+      key = ((key * 31 + sourceHash) * 31 + pos.line) * 31 + pos.column
+    }
+    add(defn.pos)
+    defn match {
+      case defn: nir.Defn.Define =>
+        defn.insts.foreach { inst =>
+          add(inst.pos)
+          inst match {
+            case let: nir.Inst.Let => key = key * 31 + let.scopeId.id
+            case _                 => ()
+          }
+        }
+      case _ => ()
+    }
+    key
+  }
 
   /** What the key of a generated file is computed from.
    *

@@ -32,6 +32,10 @@ private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
       .fold[collection.Map[String, File]](Map.empty)(_.files)
   private val current = new State(facts)
 
+  // As IncrementalCodeGenContext, only the debug metadata has them
+  private val withPositions =
+    meta.config.sourceLevelDebuggingConfig.enabled
+
   // Replaced only when every file was generated, see finish
   states.remove(workDir)
 
@@ -41,10 +45,13 @@ private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
    *  previous build.
    */
   def keyOf(file: String, defns: Seq[nir.Defn]): Option[FileKey] =
-    previous.get(file).filter(prev => same(prev.defns, defns)).map { prev =>
-      reused.incrementAndGet()
-      prev.key
-    }
+    previous
+      .get(file)
+      .filter(prev => same(prev.defns, defns, withPositions))
+      .map { prev =>
+        reused.incrementAndGet()
+        prev.key
+      }
 
   /** Remembers the key computed for the file with the `defns`, not lowered. */
   def update(file: String, defns: Seq[nir.Defn], key: FileKey): Unit =
@@ -62,6 +69,8 @@ private[codegen] class LoweringReuse(config: build.Config, meta: Metadata) {
 }
 
 private[codegen] object LoweringReuse {
+  import IncrementalCodeGenContext.positionsKey
+
   private final class File(
       val defns: Seq[nir.Defn],
       val key: IncrementalCodeGenContext.FileKey
@@ -76,9 +85,15 @@ private[codegen] object LoweringReuse {
   /* Equal definitions have equal keys. Most are the same instances: only the
    * generated ones and those resolved while linking are new in each build.
    */
-  private def same(left: Seq[nir.Defn], right: Seq[nir.Defn]): Boolean =
+  private def same(
+      left: Seq[nir.Defn],
+      right: Seq[nir.Defn],
+      withPositions: Boolean
+  ): Boolean =
     left.size == right.size && left.iterator.zip(right.iterator).forall {
-      case (left, right) => (left eq right) || left == right
+      case (left, right) =>
+        (left eq right) || left == right &&
+          (!withPositions || positionsKey(left) == positionsKey(right))
     }
 
   /** Everything lowering reads of the program besides the lowered definition.
