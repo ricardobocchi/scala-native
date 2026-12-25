@@ -21,7 +21,7 @@ private[codegen] class IncrementalCodeGenContext(
     config: build.Config,
     meta: Metadata
 ) {
-  import IncrementalCodeGenContext.FileKey
+  import IncrementalCodeGenContext._
 
   private val seed: Long = meta.emissionFacts.##.toLong
   private val package2hash: TrieMap[String, Long] = TrieMap[String, Long]()
@@ -46,7 +46,7 @@ private[codegen] class IncrementalCodeGenContext(
 
   def addEntry(packageName: String, defns: Seq[nir.Defn]): FileKey = {
     val key = new FileKey(
-      defns.foldLeft(0L)(_ + _.hashCode()),
+      defns.foldLeft(declaredRttiKey(defns))(_ + _.hashCode()),
       referredScopes(defns)
     )
     addEntry(packageName, key)
@@ -89,6 +89,7 @@ private[codegen] class IncrementalCodeGenContext(
     pack2hashPrev.clear()
     changed.clear()
     ownKeys.clear()
+    rttiKeys.clear()
   }
 
   // As MetadataCodeGen.generateDebugMetadata
@@ -141,6 +142,34 @@ private[codegen] class IncrementalCodeGenContext(
       }
     }
 
+  /** Key of the types that the runtime type information referred to by `defns`
+   *  is declared with. That of a class has the size of its method table, which
+   *  changes with its subclasses.
+   */
+  private def declaredRttiKey(defns: Seq[nir.Defn]): Long = {
+    val seen = mutable.Set.empty[nir.Global.Top]
+    var key = 0L
+    new nir.Traverse {
+      override def onVal(value: nir.Val): Unit = value match {
+        case nir.Val.Global(nir.Global.Member(owner, RttiSig), _) =>
+          if (seen.add(owner))
+            meta.analysis.infos.get(owner).foreach {
+              case info: linker.ScopeInfo => key += rttiKey(info)
+              case _                      => ()
+            }
+        case _ => super.onVal(value)
+      }
+    }.onDefns(defns)
+    key
+  }
+
+  private val rttiKeys = TrieMap.empty[nir.Global.Top, Long]
+  private def rttiKey(info: linker.ScopeInfo): Long =
+    rttiKeys.getOrElseUpdate(
+      info.name,
+      (info.name, meta.rtti.get(info).map(_.struct)).##.toLong
+    )
+
   /** The classes and traits of [[layoutsKey]] for `defns`. */
   private def referredScopes(defns: Seq[nir.Defn]): Array[nir.Global.Top] = {
     val seen = mutable.Set.empty[nir.Global.Top]
@@ -185,11 +214,13 @@ private[codegen] class IncrementalCodeGenContext(
 }
 
 private[codegen] object IncrementalCodeGenContext {
+  private val RttiSig: nir.Sig = nir.Sig.Generated("type")
 
   /** What the key of a generated file is computed from.
    *
    *  @param defns
-   *    hash of the lowered definitions
+   *    hash of the lowered definitions, and of the runtime type information
+   *    they refer to
    *  @param scopes
    *    classes and traits the generated code depends on, besides `defns`
    */
