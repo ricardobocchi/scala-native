@@ -42,7 +42,7 @@ object ClassPath {
       directory: VirtualDirectory,
       log: Logger
   ): ClassPath =
-    new Impl(directory, new Contents(directory.files), log)
+    new Impl(directory, new Contents(directory.files, identity), log)
 
   /** Create classpath based on a directory or a jar.
    *
@@ -62,8 +62,11 @@ object ClassPath {
   /** What is known about the files of a classpath entry. Can be shared by
    *  builds running at once, and does not refer to the directory it was read
    *  from, which is closed at the end of a build.
+   *
+   *  @param toKept
+   *    the path to keep for a file. Not applied to files that are not used.
    */
-  private final class Contents(files: Seq[Path]) {
+  private final class Contents(files: Seq[Path], toKept: Path => Path) {
     val (nirFiles, serviceProviders) = {
       val nirFiles = Map.newBuilder[nir.Global.Top, Path]
       // A service may have files in several directories of META-INF/services
@@ -72,7 +75,7 @@ object ClassPath {
       files.foreach {
         case path if path.toString.endsWith(".nir") =>
           val name = nir.Global.Top(io.packageNameFromPath(path))
-          nirFiles += name -> path
+          nirFiles += name -> toKept(path)
 
         // First variant for jars, seconds for local directories.
         // Files in subdirectories count too (documented): a JVM reads only
@@ -85,7 +88,7 @@ object ClassPath {
           serviceProviders.getOrElseUpdate(
             serviceName,
             mutable.ArrayBuffer.empty[Path]
-          ) += path
+          ) += toKept(path)
 
         case _ => ()
       }
@@ -152,9 +155,11 @@ object ClassPath {
 
     // Paths of the jar's file system would keep it in memory. They are relative
     // to the jar: on Windows a rooted path would no longer start with a `/`.
+    // Other files of a jar may have names that are not valid on this platform.
     private def read(directory: VirtualDirectory): Contents =
       new Contents(
-        directory.files.map(path => Paths.get(path.toString.stripPrefix("/")))
+        directory.files,
+        path => Paths.get(path.toString.stripPrefix("/"))
       )
   }
 

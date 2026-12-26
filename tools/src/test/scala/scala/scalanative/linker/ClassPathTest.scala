@@ -14,7 +14,11 @@ class ClassPathTest {
   private val A = nir.Global.Top("A")
   private val B = nir.Global.Top("B")
 
-  private def writeJar(jar: Path, source: String): Unit = {
+  private def writeJar(
+      jar: Path,
+      source: String,
+      resources: Seq[String] = Nil
+  ): Unit = {
     val outDir = Files.createTempDirectory("classpath-test-out")
     val temp = Files.createTempFile("classpath-test", ".jar")
     try {
@@ -22,14 +26,18 @@ class ClassPathTest {
         NIRCompiler.getCompiler(outDir).compile(sources)
       }
       val out = new ZipOutputStream(Files.newOutputStream(temp))
-      try
+      try {
         outDir.toFile.listFiles().filter(_.getName.endsWith(".nir")).foreach {
           file =>
             out.putNextEntry(new ZipEntry(file.getName))
             out.write(Files.readAllBytes(file.toPath))
             out.closeEntry()
         }
-      finally out.close()
+        resources.foreach { name =>
+          out.putNextEntry(new ZipEntry(name))
+          out.closeEntry()
+        }
+      } finally out.close()
       Files.move(temp, jar, StandardCopyOption.REPLACE_EXISTING)
     } finally {
       Files.deleteIfExists(temp)
@@ -95,6 +103,13 @@ class ClassPathTest {
         assertEquals(jar, source.directory)
         assertEquals(Paths.get("A.nir"), source.path)
       }
+    }
+
+  // Not valid as a path on Windows, nor on Linux if the locale is not UTF-8
+  @Test def ignoresResourcesWithNamesInvalidOnPlatform(): Unit =
+    withJar("class A") { jar =>
+      writeJar(jar, "class A", resources = Seq("META-INF/build:\u00e9.txt"))
+      assertTrue(load(jar, A).nonEmpty)
     }
 
   // On Windows there is no relative path to a jar on another drive
