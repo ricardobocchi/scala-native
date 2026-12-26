@@ -1,7 +1,7 @@
 package scala.scalanative
 package linker
 
-import java.nio.file.{Files, Path, StandardCopyOption}
+import java.nio.file.{Files, Path, Paths, StandardCopyOption}
 import java.util.zip.{ZipEntry, ZipOutputStream}
 
 import org.junit.Assert._
@@ -93,9 +93,19 @@ class ClassPathTest {
       load(jar, A).foreach { defn =>
         val source = defn.pos.nirSource
         assertEquals(jar, source.directory)
-        assertEquals(java.nio.file.Paths.get("A.nir"), source.path)
+        assertEquals(Paths.get("A.nir"), source.path)
       }
     }
+
+  // On Windows there is no relative path to a jar on another drive
+  @Test def definitionsReferToPathOfJarAsGiven(): Unit =
+    if (!scala.util.Properties.isWin)
+      withJar("class A") { jar =>
+        val relative = Paths.get("").toAbsolutePath().relativize(jar)
+        for (path <- Seq(relative.toAbsolutePath(), relative);
+            defn <- load(path, A))
+          assertEquals(path, defn.pos.nirSource.directory)
+      }
 
   @Test def readsJarBehindRedirectedLinkAgain(): Unit =
     if (!scala.util.Properties.isWin)

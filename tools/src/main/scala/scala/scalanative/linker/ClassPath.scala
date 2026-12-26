@@ -112,6 +112,7 @@ object ClassPath {
   private object JarCache {
     private case class Stamp(file: Path, size: Long, modified: FileTime)
 
+    // By the path as given: definitions refer to it, to look up their sources.
     // Soft references: given up when the build runs out of memory
     private val entries =
       TrieMap.empty[Path, (Stamp, SoftReference[Contents])]
@@ -121,15 +122,14 @@ object ClassPath {
      *  the last class is loaded.
      */
     def open(jar: Path)(implicit in: Scope): (VirtualDirectory, Contents) = {
-      val key = jar.toAbsolutePath()
-      val before = stampOf(key)
+      val before = stampOf(jar)
       val directory = VirtualDirectory.real(jar)
       val contents =
         // Replaced meanwhile: it is not known which version was opened
-        if (stampOf(key) != before) read(directory)
+        if (stampOf(jar) != before) read(directory)
         else
           entries
-            .get(key)
+            .get(jar)
             .collect { case (`before`, contents) => contents.get() }
             .filter(_ != null)
             .getOrElse {
@@ -138,7 +138,7 @@ object ClassPath {
                   if (contents.get() == null) entries.remove(key)
               }
               val contents = read(directory)
-              entries.put(key, (before, new SoftReference(contents)))
+              entries.put(jar, (before, new SoftReference(contents)))
               contents
             }
       (directory, contents)
